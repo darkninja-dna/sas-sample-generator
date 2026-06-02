@@ -104,14 +104,23 @@ def is_excluded(path_parts: tuple[str, ...]) -> bool:
     return False
 
 
-def list_payload_files(source: Path) -> list[tuple[Path, str]]:
+def list_payload_files(
+    source: Path, exclude_segments: frozenset[str] = frozenset()
+) -> list[tuple[Path, str]]:
     """Walk `source`, return [(abs_path, archive_rel_path)] sorted by archive
     path. Excluded admin paths are filtered out. Empty dirs are not represented
-    (zip auto-creates parents on add)."""
+    (zip auto-creates parents on add).
+
+    `exclude_segments` additionally drops any path that contains one of those
+    path segments — e.g. {'sources'} ships a zones-only instrument pack (the
+    24-bit source reference pitches aren't used at runtime, only zones/ are)."""
     entries: list[tuple[Path, str]] = []
     for root, dirs, files in os.walk(source):
         # Filter dirs in-place so os.walk skips excluded subtrees entirely.
-        dirs[:] = sorted(d for d in dirs if not (d.startswith("_") or d.startswith(".")))
+        dirs[:] = sorted(
+            d for d in dirs
+            if not (d.startswith("_") or d.startswith(".")) and d not in exclude_segments
+        )
         files = sorted(files)
         for name in files:
             if name.startswith(".") or name.startswith("_"):
@@ -119,6 +128,8 @@ def list_payload_files(source: Path) -> list[tuple[Path, str]]:
             abs_path = Path(root) / name
             rel_parts = abs_path.relative_to(source).parts
             if is_excluded(rel_parts):
+                continue
+            if exclude_segments and any(part in exclude_segments for part in rel_parts):
                 continue
             archive_path = "/".join(rel_parts)
             entries.append((abs_path, archive_path))
@@ -176,6 +187,31 @@ def write_zip(out_path: Path, manifest: dict, files: list[tuple[Path, str]]) -> 
                 zf.writestr(info, src.read())
 
 
+def write_zip_stream(out_stream, manifest: dict, files: list[tuple[Path, str]]) -> None:
+    """Write the same deterministic zip as write_zip(), but to a binary stream
+    (e.g. sys.stdout.buffer) so it can be piped straight to an uploader without
+    a local intermediate file — needed for packs too big to fit on local disk.
+
+    Python's zipfile detects an unseekable stream and emits data descriptors
+    (it never seeks back to patch local headers), so the result is still a
+    valid zip with a proper central directory at the end (yauzl in the app
+    reads that). Byte layout stays reproducible for identical input (sorted
+    file list + fixed mtime), so the sha256 is stable."""
+    manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    with zipfile.ZipFile(out_stream, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        info = zipfile.ZipInfo(filename="_pack-version.json", date_time=FIXED_ZIP_DATE)
+        info.external_attr = 0o644 << 16
+        info.compress_type = zipfile.ZIP_DEFLATED
+        zf.writestr(info, manifest_bytes)
+
+        for abs_path, archive_path in files:
+            info = zipfile.ZipInfo(filename=archive_path, date_time=FIXED_ZIP_DATE)
+            info.external_attr = 0o644 << 16
+            info.compress_type = zipfile.ZIP_DEFLATED
+            with open(abs_path, "rb") as src:
+                zf.writestr(info, src.read())
+
+
 def write_dir(out_path: Path, manifest: dict, files: list[tuple[Path, str]]) -> None:
     """Write a ready-to-consume library DIRECTORY — the exact tree the zip would
     extract to: `_pack-version.json` at the root + the payload. Its CONTENTS drop
@@ -207,9 +243,17 @@ def sha256_file(path: Path) -> str:
 
 
 def build_pack(pack: str, version: str, source: Path, out_dir: Path,
-               fmt: str = "zip") -> dict:
-    """Build the pack as a zip ('zip'), a ready-to-consume directory ('dir'), or
-    both ('both'). Returns {'zip': path_or_None, 'dir': path_or_None}."""
+               fmt: str = "zip", exclude_segments: frozenset[str] = frozenset()) -> dict:
+    """Build the pack as a zip ('zip'), a ready-to-consume directory ('dir'),
+    'both', or a 'stream' (zip written to stdout for piping straight to an
+    uploader — for packs too big to fit on local disk). Returns
+    {'zip': path_or_None, 'dir': path_or_None}.
+
+    In 'stream' mode ALL diagnostics go to stderr so stdout carries only zip
+    bytes."""
+    # Stream mode reserves stdout for zip bytes — route logs to stderr.
+    log = (lambda *a, **k: print(*a, file=sys.stderr, **k)) if fmt == "stream" else print
+
     if pack not in PACK_REGISTRY:
         sys.exit(f"unknown pack {pack!r}; expected one of {sorted(PACK_REGISTRY)}")
     if not source.exists():
@@ -220,19 +264,30 @@ def build_pack(pack: str, version: str, source: Path, out_dir: Path,
     reg = PACK_REGISTRY[pack]
     pack_id = reg["pack_id"]
 
-    print(f"[build_pack] pack={pack} pack_id={pack_id} version={version} format={fmt}")
-    print(f"[build_pack] source: {source}")
+    log(f"[build_pack] pack={pack} pack_id={pack_id} version={version} format={fmt}")
+    log(f"[build_pack] source: {source}")
+    if exclude_segments:
+        log(f"[build_pack] excluding path segments: {sorted(exclude_segments)}")
 
-    files = list_payload_files(source)
+    files = list_payload_files(source, exclude_segments)
     if not files:
         sys.exit(f"no payload files found under {source} (after admin-path exclusions)")
 
     manifest = build_version_manifest(pack_id, version, files)
-    print(f"[build_pack] files: {manifest['fileCount']}  "
-          f"uncompressed: {manifest['sizeBytesUncompressed']:,} bytes")
+    log(f"[build_pack] files: {manifest['fileCount']}  "
+        f"uncompressed: {manifest['sizeBytesUncompressed']:,} bytes")
+
+    result: dict = {"zip": None, "dir": None}
+
+    if fmt == "stream":
+        log("[build_pack] streaming zip to stdout (pipe to your uploader)...")
+        write_zip_stream(sys.stdout.buffer, manifest, files)
+        sys.stdout.buffer.flush()
+        log(f"[build_pack] streamed {manifest['fileCount'] + 1} entries "
+            f"({manifest['sizeBytesUncompressed']:,} uncompressed bytes)")
+        return result
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    result: dict = {"zip": None, "dir": None}
 
     if fmt in ("zip", "both"):
         out_path = out_dir / f"{pack_id}-v{version}.zip"
@@ -429,10 +484,14 @@ def main() -> None:
                         help="Source directory. Defaults to $SAS_OUTPUTS_DIR/<pack-subdir>")
     parser.add_argument("--out", default="./dist",
                         help="Output directory (default: ./dist)")
-    parser.add_argument("--format", choices=["zip", "dir", "both"], default="zip",
+    parser.add_argument("--format", choices=["zip", "dir", "both", "stream"], default="zip",
                         help="zip = distributable .zip (default); dir = ready-to-consume "
                              "library dir (dist/<subdir>/) to drop into the app's "
-                             "<userData>/sample-packs/<subdir>/; both")
+                             "<userData>/sample-packs/<subdir>/; both; stream = write the zip "
+                             "to stdout (pipe to gcloud/gsutil) for packs too big for local disk")
+    parser.add_argument("--exclude-sources", action="store_true",
+                        help="Drop any 'sources/' path from the payload — ships a zones-only "
+                             "instrument pack (the 24-bit source pitches aren't used at runtime)")
     parser.add_argument("--smoke-test", action="store_true",
                         help="Run a self-contained smoke test against a tiny synthetic fixture")
     args = parser.parse_args()
@@ -454,8 +513,9 @@ def main() -> None:
         source = Path(sas_outputs).resolve() / subdir
 
     out_dir = Path(args.out).resolve()
+    exclude_segments = frozenset({"sources"}) if args.exclude_sources else frozenset()
     build_pack(pack=args.pack, version=args.version, source=source, out_dir=out_dir,
-               fmt=args.format)
+               fmt=args.format, exclude_segments=exclude_segments)
 
 
 if __name__ == "__main__":
