@@ -50,6 +50,7 @@ import argparse
 import hashlib
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -153,10 +154,17 @@ def build_version_manifest(
     pack_id: str,
     version: str,
     files: list[tuple[Path, str]],
+    variant: Optional[str] = None,
+    sample_fraction: Optional[float] = None,
+    sample_seed: Optional[str] = None,
 ) -> dict:
-    """Build the _pack-version.json contents written into the zip root."""
+    """Build the _pack-version.json contents written into the zip root.
+
+    `variant` is omitted for the full pack so full builds stay byte-identical
+    with already-published artifacts (the app treats a missing variant as
+    'large'). Sampled builds record their fraction + seed as provenance."""
     total_bytes = sum(p.stat().st_size for p, _ in files)
-    return {
+    manifest = {
         "packId": pack_id,
         "version": version,
         "schemaVersion": 1,
@@ -165,6 +173,47 @@ def build_version_manifest(
         "sizeBytesUncompressed": total_bytes,
         "fileCount": len(files),
     }
+    if variant:
+        manifest["variant"] = variant
+        manifest["sampleFraction"] = sample_fraction
+        manifest["sampleSeed"] = sample_seed
+    return manifest
+
+
+def sample_instrument_subset(
+    entries: list[tuple[Path, str]], fraction: float, seed: str
+) -> list[tuple[Path, str]]:
+    """Deterministically keep `fraction` of instruments per category.
+
+    The sampling unit is a WHOLE instrument folder (`<category>/<id>/...`) —
+    an instrument with some of its zone files missing is broken, so partial
+    folders are never allowed. Selection is seeded per category
+    (`random.Random(f"{seed}:{category}")` over the sorted id list), so the
+    same seed + source always reproduces the same subset — which also makes
+    the small pack a stable strict subset of the full pack across rebuilds."""
+    by_category: dict[str, set[str]] = {}
+    for _, archive_path in entries:
+        parts = archive_path.split("/")
+        if len(parts) < 3:
+            sys.exit(
+                f"--variant sampling expects <category>/<instrument-id>/<file> layout; "
+                f"got flat entry: {archive_path}"
+            )
+        by_category.setdefault(parts[0], set()).add(parts[1])
+
+    selected: set[tuple[str, str]] = set()
+    for category in sorted(by_category):
+        ids = sorted(by_category[category])
+        k = max(1, round(len(ids) * fraction))
+        rng = random.Random(f"{seed}:{category}")
+        selected.update((category, inst) for inst in rng.sample(ids, k))
+
+    kept = [
+        (abs_path, archive_path)
+        for abs_path, archive_path in entries
+        if tuple(archive_path.split("/")[:2]) in selected
+    ]
+    return kept
 
 
 def write_zip(out_path: Path, manifest: dict, files: list[tuple[Path, str]]) -> None:
@@ -243,7 +292,10 @@ def sha256_file(path: Path) -> str:
 
 
 def build_pack(pack: str, version: str, source: Path, out_dir: Path,
-               fmt: str = "zip", exclude_segments: frozenset[str] = frozenset()) -> dict:
+               fmt: str = "zip", exclude_segments: frozenset[str] = frozenset(),
+               variant: Optional[str] = None,
+               sample_fraction: Optional[float] = None,
+               sample_seed: Optional[str] = None) -> dict:
     """Build the pack as a zip ('zip'), a ready-to-consume directory ('dir'),
     'both', or a 'stream' (zip written to stdout for piping straight to an
     uploader — for packs too big to fit on local disk). Returns
@@ -273,7 +325,22 @@ def build_pack(pack: str, version: str, source: Path, out_dir: Path,
     if not files:
         sys.exit(f"no payload files found under {source} (after admin-path exclusions)")
 
-    manifest = build_version_manifest(pack_id, version, files)
+    if variant:
+        if pack != "instruments":
+            sys.exit(f"--variant sampling is only defined for the instruments pack (got {pack!r})")
+        if not sample_fraction or not (0 < sample_fraction < 1):
+            sys.exit(f"--variant requires --sample-fraction in (0, 1); got {sample_fraction!r}")
+        if not sample_seed:
+            sys.exit("--variant requires --sample-seed (rebuilds must reproduce the same subset)")
+        before = len(files)
+        files = sample_instrument_subset(files, sample_fraction, sample_seed)
+        log(f"[build_pack] variant={variant}: sampled {len(files)}/{before} files "
+            f"(fraction={sample_fraction}, seed={sample_seed!r})")
+
+    manifest = build_version_manifest(pack_id, version, files,
+                                      variant=variant,
+                                      sample_fraction=sample_fraction,
+                                      sample_seed=sample_seed)
     log(f"[build_pack] files: {manifest['fileCount']}  "
         f"uncompressed: {manifest['sizeBytesUncompressed']:,} bytes")
 
@@ -290,7 +357,10 @@ def build_pack(pack: str, version: str, source: Path, out_dir: Path,
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if fmt in ("zip", "both"):
-        out_path = out_dir / f"{pack_id}-v{version}.zip"
+        # Variant zips get a name suffix matching the published convention
+        # (e.g. sas-instrument-pack-v3-small.zip alongside ...-v3-large.zip).
+        suffix = f"-{variant}" if variant else ""
+        out_path = out_dir / f"{pack_id}-v{version}{suffix}.zip"
         if out_path.exists():
             out_path.unlink()
         t0 = time.time()
@@ -454,6 +524,64 @@ def smoke_test() -> None:
         assert emitted == expected, f"dir payload != zip payload; diff={emitted ^ expected}"
         print(f"[smoke_test] dir-emit OK ({len(emitted)} files incl. marker)")
 
+        # --- compact variant sampling (--variant small) ---
+        print()
+        print("[smoke_test] verifying compact-variant sampling (--variant small)...")
+
+        def synth_instrument(category: str, inst_id: str) -> None:
+            d = source / category / inst_id
+            (d / "zones").mkdir(parents=True)
+            m = dict(manifest)
+            m["instrument_id"] = inst_id
+            m["category_id"] = category
+            m["sources"] = []
+            m["zones"] = [
+                {"sample": "zones/060.wav", "root_midi": 60, "min_midi": 0, "max_midi": 127},
+            ]
+            (d / "manifest.json").write_text(json.dumps(m, indent=2))
+            (d / "zones" / "060.wav").write_bytes(b"RIFF\x00\x00\x00\x00WAVEfmt fake-wav")
+
+        for cat in ("keys", "pads"):
+            for i in range(3):
+                synth_instrument(cat, f"{cat}-{i:03d}")
+
+        def build_small() -> Path:
+            return build_pack(
+                pack="instruments", version="smoke", source=source, out_dir=dist,
+                variant="small", sample_fraction=0.34, sample_seed="smoke-seed",
+            )["zip"]
+
+        small_path = build_small()
+        assert small_path.name == "sas-instrument-pack-vsmoke-small.zip", small_path.name
+        with zipfile.ZipFile(small_path) as zf:
+            small_names = set(zf.namelist())
+            sv = json.loads(zf.read("_pack-version.json"))
+            assert sv["variant"] == "small", sv
+            assert sv["sampleFraction"] == 0.34 and sv["sampleSeed"] == "smoke-seed", sv
+            # fraction 0.34 of 3 instruments -> k = max(1, round(1.02)) = 1 per category;
+            # basses has 1 instrument -> also 1. Every selected folder must be COMPLETE.
+            picked: dict[str, set[str]] = {}
+            for n in small_names - {"_pack-version.json"}:
+                cat, inst = n.split("/")[:2]
+                picked.setdefault(cat, set()).add(inst)
+            assert set(picked) == {"basses", "keys", "pads"}, picked
+            assert all(len(v) == 1 for v in picked.values()), picked
+            for cat, insts in picked.items():
+                inst = next(iter(insts))
+                assert f"{cat}/{inst}/manifest.json" in small_names, f"incomplete folder {cat}/{inst}"
+            # Strict subset of the full pack's entries
+            full_path = build_pack(pack="instruments", version="smoke", source=source,
+                                   out_dir=dist)["zip"]
+            with zipfile.ZipFile(full_path) as full_zf:
+                assert small_names - {"_pack-version.json"} < set(full_zf.namelist()), \
+                    "small pack is not a strict subset of the full pack"
+
+        # Same seed -> identical selection + identical bytes
+        small_sha_1 = sha256_file(small_path)
+        small_sha_2 = sha256_file(build_small())
+        assert small_sha_1 == small_sha_2, "variant sampling is non-deterministic"
+        print(f"[smoke_test] compact-variant OK (deterministic, sha256={small_sha_1[:16]}...)")
+
         # Build twice and confirm sha256 stays identical (determinism check)
         print()
         print("[smoke_test] determinism check: rebuilding...")
@@ -492,6 +620,14 @@ def main() -> None:
     parser.add_argument("--exclude-sources", action="store_true",
                         help="Drop any 'sources/' path from the payload — ships a zones-only "
                              "instrument pack (the 24-bit source pitches aren't used at runtime)")
+    parser.add_argument("--variant", choices=["small"],
+                        help="Build a sampled compact variant (instruments only): keeps a "
+                             "deterministic per-category fraction of WHOLE instrument folders "
+                             "and records variant/fraction/seed in the version marker")
+    parser.add_argument("--sample-fraction", type=float,
+                        help="Fraction of instruments to keep per category (e.g. 0.10)")
+    parser.add_argument("--sample-seed",
+                        help="Seed string for the deterministic subset selection")
     parser.add_argument("--smoke-test", action="store_true",
                         help="Run a self-contained smoke test against a tiny synthetic fixture")
     args = parser.parse_args()
@@ -515,7 +651,9 @@ def main() -> None:
     out_dir = Path(args.out).resolve()
     exclude_segments = frozenset({"sources"}) if args.exclude_sources else frozenset()
     build_pack(pack=args.pack, version=args.version, source=source, out_dir=out_dir,
-               fmt=args.format, exclude_segments=exclude_segments)
+               fmt=args.format, exclude_segments=exclude_segments,
+               variant=args.variant, sample_fraction=args.sample_fraction,
+               sample_seed=args.sample_seed)
 
 
 if __name__ == "__main__":

@@ -46,6 +46,20 @@ python scripts/build_pack.py --pack instruments --version 1 \
 # no download step:
 python scripts/build_pack.py --pack instruments --version 1 --format dir
 # both libraries at once: DRUM_VERSION=N INSTRUMENT_VERSION=N ./scripts/build_libraries.sh
+
+# COMPACT ('small') instrument variant — a deterministic per-category sample
+# of WHOLE instrument folders, published alongside the full pack so the CTA
+# can offer "Compact" vs "Complete". Keep --sample-seed FIXED per version so
+# rebuilds reproduce the identical subset (v3 used --sample-seed sas-v3), and
+# rebuild it whenever a new full version ships (both zips carry the same
+# `version`; the small marker adds variant/sampleFraction/sampleSeed).
+# The extracted full pack itself is a valid --source (the v3 small pack was
+# built from the app's installed copy — see the --source override above).
+python scripts/build_pack.py --pack instruments --version 3 \
+    --variant small --sample-fraction 0.10 --sample-seed sas-v3 \
+    --source ~/Library/Application\ Support/signals-and-sorcery/sample-packs/instruments
+# -> dist/sas-instrument-pack-v3-small.zip; paste its size/sha256/
+#    sizeBytesUncompressed into sample-packs.ts `variants.small`
 ```
 
 The script prints, at the end:
@@ -68,9 +82,11 @@ gsutil cp dist/sas-instrument-pack-v1.zip gs://docs-assets/
 ```
 
 The bucket is `gs://docs-assets/` (same bucket the existing loops library
-pack uses). Files should be publicly readable — check with:
+pack uses). The bucket uses per-object ACLs and `gsutil cp` does NOT make
+new objects public — grant read explicitly, then check anonymously:
 
 ```bash
+gsutil acl ch -u AllUsers:R gs://docs-assets/sas-drum-pack-v1.zip
 curl -I https://storage.googleapis.com/docs-assets/sas-drum-pack-v1.zip
 # Expect 200 OK with content-length matching the zip size
 ```
