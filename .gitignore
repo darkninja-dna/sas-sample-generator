@@ -6,6 +6,8 @@ outputs/processed/
 outputs/rejected/
 outputs/manifests/
 *.zip
+# build_pack.py --format dir emits multi-GB raw sample trees here that *.zip misses
+dist/
 .DS_Store
 .claude/
 .env
