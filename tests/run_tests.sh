@@ -15,13 +15,19 @@ set -uo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
-# Prefer the project venv; fall back to python3 on PATH.
+# Prefer the project venv (POSIX or Windows layout); fall back to PATH.
 if [[ -x ".venv/bin/python" ]]; then
   PY=".venv/bin/python"
+elif [[ -x ".venv/Scripts/python.exe" ]]; then
+  # Windows venv layout (Git Bash).
+  PY=".venv/Scripts/python.exe"
 elif command -v python3 >/dev/null 2>&1; then
   PY="python3"
+elif command -v python >/dev/null 2>&1; then
+  # Windows installs name it `python`.
+  PY="python"
 else
-  echo "ERROR: no python found (.venv/bin/python or python3)" >&2
+  echo "ERROR: no python found (.venv/bin/python, .venv/Scripts/python.exe, python3, python)" >&2
   exit 1
 fi
 echo "Using: $("${PY}" --version 2>&1) (${PY})"
