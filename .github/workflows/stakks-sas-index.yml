@@ -19,6 +19,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: gh release download stakks-sas-v3-samples --repo "$GITHUB_REPOSITORY" --pattern sas-library-index.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install numpy scipy soundfile requests
       - id: plan
         run: python scripts/stakks_index_sas.py plan
   measure:
