@@ -119,8 +119,11 @@ def shard(kind,number):
 def validate():
     p=json.loads(pathlib.Path("sas-pack-plan.json").read_text())
     repo=os.environ["GITHUB_REPOSITORY"]
-    release=json.loads(subprocess.check_output(["gh","api",f"repos/{repo}/releases/tags/{TAG}"],text=True))
-    assets={a["name"]:a for a in release["assets"]}
+    releases=json.loads(subprocess.check_output(["gh","api","--paginate","--slurp",f"repos/{repo}/releases?per_page=100"],text=True))
+    release=next((r for page in releases for r in page if r["tag_name"]==TAG),None)
+    if release is None:raise ValueError("Existing SAS draft release not found")
+    pages=json.loads(subprocess.check_output(["gh","api","--paginate","--slurp",f"repos/{repo}/releases/{release['id']}/assets?per_page=100"],text=True))
+    assets={a["name"]:a for page in pages for a in page}
     complete=[];totals=collections.Counter()
     for s in p["shards"]:
         asset=s["asset"];meta=asset+".index.json"

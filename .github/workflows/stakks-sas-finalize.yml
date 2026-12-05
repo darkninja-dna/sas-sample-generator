@@ -1,0 +1,23 @@
+name: Finish verified SAS sample release
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/stakks-sas-finalize.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: stakks-sas-samples
+  cancel-in-progress: false
+env:
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  finalize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Recover existing uploaded pack plan
+        run: gh release download stakks-sas-v3-samples --repo "$GITHUB_REPOSITORY" --pattern sas-pack-plan.json
+      - name: Validate all already uploaded audio shards and publish
+        run: python scripts/stakks_import_sas.py validate
