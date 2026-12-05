@@ -1,0 +1,49 @@
+name: Import original SAS v3 audio for STAKKS
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/stakks-import-sas.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: stakks-sas-samples
+  cancel-in-progress: false
+env:
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        run: python scripts/stakks_import_sas.py plan
+      - name: Create draft sample release
+        run: |
+          gh release view stakks-sas-v3-samples --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create stakks-sas-v3-samples --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title "STAKKS AI samples — SAS v3" --notes "Original Signals & Sorcery SAS v3 WAV files and manifests, repackaged without conversion. Source: https://github.com/shiehn/sas-sample-generator. CC0 status supplied by STAKKS owner; no separate audio-specific licence verification. No model weights included. Published only after every shard is validated."
+          gh release upload stakks-sas-v3-samples sas-pack-plan.json --repo "$GITHUB_REPOSITORY" --clobber
+  import:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read original sample manifest
+        run: gh release download stakks-sas-v3-samples --repo "$GITHUB_REPOSITORY" --pattern sas-pack-plan.json
+      - name: Import original audio shard with byte-level verification
+        run: python scripts/stakks_import_sas.py shard --kind "${{ matrix.kind }}" --number "${{ matrix.number }}"
+  validate:
+    needs: [plan, import]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: gh release download stakks-sas-v3-samples --repo "$GITHUB_REPOSITORY" --pattern sas-pack-plan.json
+      - run: python scripts/stakks_import_sas.py validate
