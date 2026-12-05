@@ -1,0 +1,63 @@
+name: Measure complete SAS v3 sample library
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/stakks-sas-index.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: stakks-sas-index
+  cancel-in-progress: false
+env:
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: gh release download stakks-sas-v3-samples --repo "$GITHUB_REPOSITORY" --pattern sas-library-index.json
+      - id: plan
+        run: python scripts/stakks_index_sas.py plan
+  measure:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install numpy scipy soundfile requests
+      - run: gh release download stakks-sas-v3-samples --repo "$GITHUB_REPOSITORY" --pattern sas-library-index.json
+      - name: Measure and verify original WAVs and byte-range playback
+        run: python scripts/stakks_index_sas.py scan --asset "${{ matrix.asset }}"
+  finalize:
+    needs: [plan, measure]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install numpy scipy soundfile requests
+      - run: gh release download stakks-sas-v3-samples --repo "$GITHUB_REPOSITORY" --pattern sas-library-index.json
+      - name: Validate every feature shard and every publisher zone
+        run: python scripts/stakks_index_sas.py finalize
+      - name: Commit complete index manifest for STAKKS to pin
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir -p stakks-library
+          cp sas-index-manifest.json stakks-library/manifest.json
+          git add stakks-library/manifest.json
+          git commit -m "Publish complete measured SAS v3 index [skip ci]"
+          git push origin HEAD:main
